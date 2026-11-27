@@ -3,6 +3,7 @@ package logflow
 import (
 	"errors"
 	"fmt"
+	"sync"
 )
 
 var (
@@ -11,9 +12,12 @@ var (
 )
 
 type Service struct {
-	tasks     map[int]Task
-	nextID    int
-	processor Processor
+	mu         sync.RWMutex
+	pool       *WorkerPool
+	activeSync int
+	tasks      map[int]Task
+	nextID     int
+	processor  Processor
 }
 
 func NewService(processor Processor) *Service {
@@ -29,6 +33,8 @@ func (s *Service) CreateTask(logs []string) (Task, error) {
 		return Task{}, err
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	task := Task{
 		ID:     s.nextID,
 		Logs:   append([]string(nil), logs...),
@@ -42,6 +48,8 @@ func (s *Service) CreateTask(logs []string) (Task, error) {
 }
 
 func (s *Service) GetTask(id int) (Task, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	task, exists := s.tasks[id]
 	if !exists {
 		return Task{}, fmt.Errorf(
@@ -65,44 +73,53 @@ func cloneTask(task Task) Task {
 	return task
 }
 
+// ProcessTask preserves the SIS 1 synchronous API. Once a pool is started,
+// all processing must go through Submit to respect the worker limit.
 func (s *Service) ProcessTask(id int) (Task, error) {
-	task, exists := s.tasks[id]
-	if !exists {
-		return Task{}, fmt.Errorf(
-			"%w: id=%d",
-			ErrTaskNotFound,
-			id,
-		)
+	s.mu.Lock()
+	if s.pool != nil {
+		s.mu.Unlock()
+		return Task{}, ErrUseQueue
 	}
+	s.activeSync++
+	defer func() { s.mu.Lock(); s.activeSync--; s.mu.Unlock() }()
+	return s.processLocked(id, StatusPending)
+}
 
-	if task.Status != StatusPending {
-		return Task{}, fmt.Errorf(
-			"%w: task %d has status %s",
-			ErrInvalidState,
-			id,
-			task.Status,
-		)
+func (s *Service) processQueued(id int) {
+	s.mu.Lock()
+	_, _ = s.processLocked(id, StatusQueued)
+}
+
+// processLocked takes ownership of the held write lock and releases it.
+func (s *Service) processLocked(id int, expected TaskStatus) (Task, error) {
+	task, ok := s.tasks[id]
+	if !ok {
+		s.mu.Unlock()
+		return Task{}, fmt.Errorf("%w: id=%d", ErrTaskNotFound, id)
 	}
-
+	if task.Status != expected {
+		s.mu.Unlock()
+		return Task{}, fmt.Errorf("%w: task %d has status %s", ErrInvalidState, id, task.Status)
+	}
 	task.Status = StatusProcessing
 	s.tasks[id] = task
-
-	result, err := s.processor.Process(task.Logs)
+	s.mu.Unlock()
+	result, err := s.processor.Process(append([]string(nil), task.Logs...))
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err != nil {
-		task.Status = StatusPending
+		task.Status = StatusFailed
+		task.Error = err.Error()
+		if expected == StatusPending {
+			task.Status = StatusPending
+			task.Error = ""
+		}
 		s.tasks[id] = task
-
-		return Task{}, fmt.Errorf(
-			"process task %d: %w",
-			id,
-			err,
-		)
+		return Task{}, fmt.Errorf("process task %d: %w", id, err)
 	}
-
 	task.Result = &result
 	task.Status = StatusCompleted
-
 	s.tasks[id] = task
-
 	return cloneTask(task), nil
 }

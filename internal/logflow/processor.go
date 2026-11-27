@@ -85,7 +85,6 @@ func (p LogProcessor) Process(logs []string) (LogResult, error) {
 
 		case "WARN":
 			result.WarnCount++
-
 		case "ERROR":
 			result.ErrorCount++
 		}

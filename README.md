@@ -1,156 +1,53 @@
-# LogFlow
+# LogFlow — SIS 2: Concurrent Processing
 
-**LogFlow** is a lightweight log processing engine built with Go. It validates structured server logs, analyzes severity levels, and manages processing tasks using an in-memory storage system.
+LogFlow validates and analyzes batches of timestamped log lines in memory. Each task has a unique ID, status and result containing total, INFO, WARN, ERROR counts and error percentage. No external dependencies are required.
 
-This project is developed as part of the SIS course project for Golang Application Development at KBTU.
+## Run
 
-## Features
-
-- Structured server log validation
-- Severity-level analysis (INFO, WARN, ERROR)
-- Error rate calculation
-- Task creation with unique identifiers
-- In-memory task storage and retrieval
-- Task lifecycle management
-- Error handling and validation
-- Unit tests with Go's standard testing package
-
-## Supported Log Format
-
-Each log entry must follow this structure:
-
-```text
-YYYY-MM-DD HH:MM:SS LEVEL Message
-```
-
-Example:
-
-```text
-2026-10-16 10:00:00 INFO Server started
-2026-10-16 10:01:00 ERROR Database connection failed
-2026-10-16 10:02:00 WARN High memory usage
-2026-10-16 10:03:00 INFO Request completed
-2026-10-16 10:04:00 ERROR Request timeout
-```
-
-Supported severity levels: `INFO`, `WARN`, `ERROR`.
-
-## Example Output
-
-```text
-Task created: ID=1, Status=pending
-Task processed: ID=1, Status=completed
-
-Log Analysis Results:
-Total logs: 5
-INFO: 2
-WARN: 1
-ERROR: 2
-Error rate: 40.00%
-```
-
-## Task Lifecycle
-
-Each task follows a defined processing lifecycle:
-
-```text
-Pending -> Processing -> Completed
-```
-
-- **Pending:** Task has been created and validated.
-- **Processing:** Log analysis is being performed.
-- **Completed:** Processing finished successfully and the result is stored.
-
-A task can only be processed when its status is `Pending`.
-
-Processing a completed task again is not allowed. If processing fails, the task returns to `Pending`, and an error is returned.
-
-## Project Structure
-
-```text
-logflow/
-├── go.mod
-├── main.go
-├── README.md
-└── internal/
-    └── logflow/
-        ├── task.go
-        ├── processor.go
-        ├── service.go
-        └── service_test.go
-```
-
-## Architecture
-
-**Task**
-
-Represents a log processing request containing a unique identifier, input logs, processing status, and optional result.
-
-**Processor**
-
-An interface defining validation and processing operations.
-
-**LogProcessor**
-
-Implements log format validation and calculates log statistics.
-
-**Service**
-
-Manages task creation, retrieval, processing, and in-memory storage using a Go map.
-
-## Requirements
-
-- Go 1.27
-
-## Installation
-
-Clone the repository:
-
-```bash
-git clone https://github.com/Oralbaev/logflow.git
-cd logflow
-```
-
-Run the application:
-
-```bash
+```sh
 go run .
-```
-
-Run automated tests:
-
-```bash
-go test ./... -v
-```
-
-Run static analysis:
-
-```bash
+go test ./...
+go test -race ./...
 go vet ./...
-```
-
-Check code formatting:
-
-```bash
 gofmt -l .
 ```
 
-## Technology Stack
+On Windows the race detector requires CGO and a compatible C compiler (e.g. MinGW-w64 GCC). The module retains the original Go version from SIS 1.
 
-- Go
-- Go standard library
-- In-memory storage
-- Standard Go testing framework
+## Architecture
 
-## Roadmap
+```text
+CreateTask -> in-memory storage (map[int]Task)
+Submit(id) -> buffered channel (capacity 5)
+                  |       |       |
+               worker  worker  worker
+                  |       |       |
+              Process logs outside lock
+                          |
+              save result under RWMutex
+```
 
-- [x] Checkpoint 1: Core Go, synchronous task processing, validation and unit tests
-- [ ] Checkpoint 2: Concurrent log processing using goroutines, channels and worker pools
-- [ ] Checkpoint 3: HTTP API, context cancellation and graceful shutdown
+`NewService(LogProcessor{})` creates a service. `Start(3, 5)` starts three reusable workers and a queue for five waiting task IDs. The worker count and capacity are configurable (at least two workers and positive capacity). `CreateTask` validates and stores a pending task. `Submit(id)` is nonblocking; it returns immediately on acceptance or returns `ErrQueueFull` if no queue space is available. A rejected task remains pending and may be submitted later. Workers consume IDs from the channel, process independent batches and store results by ID. Completion order is unspecified. `GetTask(id)` returns a snapshot and can run concurrently with workers.
 
-## Current Limitations
+## Lifecycle
 
-- Tasks are stored in memory and are lost when the application exits.
-- Processing is synchronous.
-- The application does not currently expose an HTTP API.
-- Supported log levels are limited to INFO, WARN, and ERROR.
+```text
+Pending -> Queued -> Processing -> Completed
+                            |----> Failed
+```
+
+Only pending tasks can be submitted. Duplicate submissions and resubmissions of completed or failed tasks are rejected. Failed tasks retain an error message and no successful result. Queue-full and stopped-pool errors do not change task status. Creation and retrieval remain available after shutdown; submission is rejected.
+
+The original synchronous `ProcessTask` API remains available before the pool starts, preserving SIS 1 tests and retry-on-error behavior. Once a pool is started, processing must use Submit to enforce the worker limit. The pool is single-use and cannot restart. Starting while synchronous processing is active is rejected.
+
+## Synchronization
+
+`Service.mu` protects the task map, next ID, pool lifecycle, and atomic check/update operations. `GetTask` uses a read lock. `Submit` checks the status, sends without blocking and records Queued under the same write lock; a worker cannot transition to Processing until that lock is released. No lock is held during actual log analysis. Stored logs and results are copied before exposure to callers; the processor receives its own log slice. Processor implementations must support concurrent calls to Validate and Process; the default stateless LogProcessor does.
+
+## Shutdown
+
+`Shutdown` acquires the same write lock as Submit, marks the pool stopped, and closes its queue exactly once. This prevents send-on-closed-channel races. It releases the lock before waiting on the worker WaitGroup. Workers range over the queue, draining all accepted tasks before returning. Multiple shutdown calls are safe. Shutdown before Start is a no-op. Running tasks are not forcibly interrupted.
+
+## Tests
+
+The original SIS 1 tests cover validation, IDs, retrieval, results, duplicate processing and isolation. New tests use channel barriers to prove overlapping processing, bounded concurrency, full queue rejection, lifecycle, failures, concurrent access, duplicate submissions and shutdown safety. Timeouts are test safeguards, not artificial processing delays.

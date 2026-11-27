@@ -266,7 +266,6 @@ func TestTaskDataIsolation(t *testing.T) {
 	if processed.Result == nil {
 		t.Fatal("expected processing result")
 	}
-
 	processed.Result.Total = 999
 
 	again, err := service.GetTask(task.ID)
